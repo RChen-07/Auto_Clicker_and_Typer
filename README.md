@@ -1,6 +1,18 @@
-# Screen Clicker
+# Auto Clicker & Typer
 
-A small Windows desktop auto-clicker and keyboard repeater. Choose single mouse-click, ordered mouse-sequence, keyboard-key, or keyboard-text mode. Single clicks happen at the current cursor position; mouse sequences click saved positions in order with an individual wait after each step; keyboard-key mode taps the selected key, and keyboard-text mode repeats an ordered sequence of text and Enter steps.
+A lightweight Windows desktop utility for automating mouse clicks and keystrokes with hotkey controls.
+
+Use it to repeat clicks, trigger scripted mouse paths, type keys, or replay text sequences without manual input.
+
+## Features
+
+- Mouse click automation at the current cursor position
+- Multi-step mouse sequence playback with configurable gaps
+- Keyboard key repeat mode
+- Keyboard text sequence mode with text and Enter steps
+- Randomized click-rate mode for variable timing
+- Global toggle hotkey control (default: F6)
+- Repeat limit support for finite or infinite loops
 
 ## Run
 
@@ -9,12 +21,59 @@ python -m pip install -r requirements.txt
 python app.py
 ```
 
-The default toggle key is F6. Select its key control to assign a different toggle key. Set **Repeat times** to the number of actions or complete sequence cycles to run; `0` repeats indefinitely. In keyboard-key mode, select the keyboard-key control and press a key (including symbols or Enter) to repeat. In keyboard-text mode, enter text and choose **Add Text** to add it to the order, or choose **Add Enter** to add an Enter keypress. Select a step to remove it, move it up or down, or set its individual gap. The order repeats until stopped or its repeat limit is reached, and each step's gap also applies after the final step before the order repeats. Intervals are in milliseconds and can be set from 10 ms to one hour. Alternatively, enable **Random rate** and set the minimum and maximum clicks per second (0.01–100). A random rate is chosen between each action and replaces both the fixed interval and any sequence step gaps while enabled. Press the toggle key or the stop button to stop.
+## How it works
 
-In mouse-sequence mode, choose **Add Position / F8**, move the cursor to a target, and press F8 to save its coordinates. Repeat for each target. Select a step to remove it, move it up or down, or set its gap in milliseconds. The sequence loops until stopped or its repeat limit is reached; each step's gap also applies after the final step before the sequence repeats.
+### Global toggle
+
+- Default toggle key: `F6`
+- You can assign a different key from the hotkey control in the app
+- Press the toggle key again or click the stop button to stop the action
+
+### Repeat settings
+
+- Set `Repeat times` to the number of actions or full sequence cycles to run
+- Use `0` for unlimited repeats
+- Intervals are measured in milliseconds and can range from `10 ms` to `1 hour`
+
+### Mouse click mode
+
+- Repeats a single click at the current cursor position
+- Useful for repetitive clicking tasks in games, web apps, or test automation
+
+### Mouse sequence mode
+
+- Choose `Add Position / F8`
+- Move the cursor to a target position and press `F8` to save it
+- Repeat for each position in the sequence
+- Each step can have its own delay
+- The sequence loops until stopped or the repeat limit is reached
+
+### Keyboard key mode
+
+- Select a key from the keyboard control
+- Press the target key to assign it
+- The app will repeat the key press at the chosen interval
+- Supports letters, symbols, and Enter
+
+### Keyboard text mode
+
+- Enter text and click `Add Text` to append it to the playback order
+- Use `Add Enter` to insert an Enter keypress
+- Rearrange, remove, or adjust individual step gaps as needed
+- The full text sequence repeats until stopped or the repeat limit is reached
+
+### Random rate mode
+
+- Enable `Random rate`
+- Set minimum and maximum clicks per second (`0.01` to `100`)
+- A random rate is chosen between actions and overrides the fixed interval/step gaps while enabled
 
 ## Test
 
 ```powershell
 python -m unittest
 ```
+
+## Notes
+
+This project is intended for Windows and uses `pynput` for global input handling and automation.

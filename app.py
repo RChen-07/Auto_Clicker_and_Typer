@@ -206,7 +206,7 @@ def run_keyboard_sequence_cycle(
 class ScreenClicker:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Screen Clicker")
+        self.root.title("Auto Clicker & Typer")
         self.root.geometry("620x860")
         self.root.minsize(540, 760)
         self.root.configure(bg="#171b19")
@@ -1142,11 +1142,11 @@ class ScreenClicker:
         if running:
             self.activity_var.set(f"RUNNING  |  PRESS {self.hotkey_var.get()} TO STOP")
             self.activity_banner.configure(bg="#542d2a", fg="#ff9b8f")
-            self.root.title("RUNNING - Screen Clicker")
+            self.root.title("RUNNING - Auto Clicker & Typer")
         else:
             self.activity_var.set(f"READY  |  PRESS {self.hotkey_var.get()} TO START")
             self.activity_banner.configure(bg="#263329", fg="#d5f36a")
-            self.root.title("Screen Clicker")
+            self.root.title("Auto Clicker & Typer")
 
     def _click_loop(
         self,
