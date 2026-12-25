@@ -1,1267 +1,618 @@
+"""Auto Clicker desktop application for Windows and macOS."""
 import math
-import random
-import threading
-import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
-from collections.abc import Callable
+from pathlib import Path
+import sys
 
-from pynput import keyboard, mouse
+from PySide6.QtCore import QEvent, QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QScrollArea, QWidget,
+)
 
+# Keep the publicly used helper functions available to existing scripts.
+from engine import (
+    Plan, Runner, Snapshot, action_interval_seconds, has_reached_repeat_limit,
+    is_interval_input, is_rate_input, is_repeat_input, key_from_name, normalize_key,
+    random_rate_interval_seconds, run_keyboard_sequence_cycle, run_sequence_cycle,
+    send_keyboard_input, validate_gap, validate_hotkey, validate_interval, validate_rate,
+    validate_rate_range, validate_repeat_times,
+)
+from profiles import Profiles
+from shortcuts import Shortcuts
+from steps import StepEditor, coordinate
+from widgets import (
+    ASSETS, Choice, LILAC, Number, Segments, button, field, icon, label, panel,
+    row, separator, theme,
+)
 
-MIN_INTERVAL_MS = 10
-MAX_INTERVAL_MS = 3_600_000
-MIN_RATE_CPS = 0.01
-MAX_RATE_CPS = 100.0
-ClickStep = tuple[int, int, int]
-KeyboardTarget = str | keyboard.Key | keyboard.KeyCode
-KeyboardStep = tuple[KeyboardTarget, int]
-KEY_ALIASES = {
-    "control_l": "ctrl_l",
-    "control_r": "ctrl_r",
-    "return": "enter",
-    "escape": "esc",
-    "space": " ",
-    "exclam": "!",
-    "quotedbl": '"',
-    "numbersign": "#",
-    "dollar": "$",
-    "percent": "%",
-    "ampersand": "&",
-    "apostrophe": "'",
-    "parenleft": "(",
-    "parenright": ")",
-    "asterisk": "*",
-    "plus": "+",
-    "comma": ",",
-    "minus": "-",
-    "period": ".",
-    "slash": "/",
-    "colon": ":",
-    "semicolon": ";",
-    "less": "<",
-    "equal": "=",
-    "greater": ">",
-    "question": "?",
-    "at": "@",
-    "bracketleft": "[",
-    "backslash": "\\",
-    "bracketright": "]",
-    "asciicircum": "^",
-    "underscore": "_",
-    "grave": "`",
-    "braceleft": "{",
-    "bar": "|",
-    "braceright": "}",
-    "asciitilde": "~",
+MODES = ("click", "sequence", "key", "text")
+BUTTONS = ("left", "right", "middle")
+ACTIVE = {"running", "countdown", "stopping"}
+STATES = {
+    "idle": "Ready", "running": "Running", "stopping": "Stopping",
+    "stopped": "Stopped", "complete": "Complete", "error": "Failed",
 }
 
 
-def normalize_key(key_name: str) -> str:
-    normalized = key_name.lower()
-    return KEY_ALIASES.get(normalized, normalized)
-
-
-def is_interval_input(value: str) -> bool:
-    return not value or all("0" <= character <= "9" for character in value)
-
-
-def is_repeat_input(value: str) -> bool:
-    return is_interval_input(value)
-
-
-def validate_repeat_times(value: str) -> int:
-    try:
-        repeat_times = int(value)
-    except ValueError as error:
-        raise ValueError("Enter a whole number of repeats (0 means indefinitely).") from error
-
-    if repeat_times < 0:
-        raise ValueError("Repeat times must be 0 or greater.")
-    return repeat_times
-
-
-def has_reached_repeat_limit(completed_repeats: int, repeat_times: int) -> bool:
-    return repeat_times > 0 and completed_repeats >= repeat_times
-
-
-def is_rate_input(value: str) -> bool:
-    return (
-        not value
-        or (
-            value.count(".") <= 1
-            and all("0" <= character <= "9" or character == "." for character in value)
-        )
-    )
-
-
-def validate_rate(value: str) -> float:
-    try:
-        rate = float(value)
-    except ValueError as error:
-        raise ValueError("Enter a number of clicks per second.") from error
-
-    if not math.isfinite(rate) or not MIN_RATE_CPS <= rate <= MAX_RATE_CPS:
-        raise ValueError(
-            f"Rate must be {MIN_RATE_CPS:g} to {MAX_RATE_CPS:g} clicks per second."
-        )
-    return rate
-
-
-def validate_rate_range(minimum: str, maximum: str) -> tuple[float, float]:
-    minimum_rate = validate_rate(minimum)
-    maximum_rate = validate_rate(maximum)
-    if minimum_rate > maximum_rate:
-        raise ValueError("Minimum rate cannot be greater than maximum rate.")
-    return minimum_rate, maximum_rate
-
-
-def random_rate_interval_seconds(
-    rate_range: tuple[float, float],
-    choose_rate: Callable[[float, float], float] | None = None,
-) -> float:
-    choose = choose_rate or random.uniform
-    return 1 / choose(*rate_range)
-
-
-def action_interval_seconds(
-    fallback_seconds: float,
-    rate_range: tuple[float, float] | None,
-    choose_rate: Callable[[float, float], float] | None = None,
-) -> float:
-    if rate_range is None:
-        return fallback_seconds
-    return random_rate_interval_seconds(rate_range, choose_rate)
-
-
-def key_from_name(key_name: str) -> keyboard.Key | keyboard.KeyCode:
-    normalized = normalize_key(key_name)
-    if len(normalized) == 1:
-        return keyboard.KeyCode.from_char(normalized)
-
-    key = keyboard.Key.__members__.get(normalized)
-    if key is None:
-        raise ValueError(f"Unsupported keyboard key: {key_name}")
-    return key
-
-
-def send_keyboard_input(
-    target: KeyboardTarget,
-    controller: keyboard.Controller,
-) -> None:
-    if isinstance(target, str):
-        controller.type(target)
-    else:
-        controller.press(target)
-        controller.release(target)
-
-
-def validate_interval(value: str) -> int:
-    try:
-        interval = int(value)
-    except ValueError as error:
-        raise ValueError("Enter a whole number of milliseconds.") from error
-
-    if not MIN_INTERVAL_MS <= interval <= MAX_INTERVAL_MS:
-        raise ValueError(f"Interval must be {MIN_INTERVAL_MS} to {MAX_INTERVAL_MS:,} ms.")
-    return interval
-
-
-def validate_gap(value: str) -> int:
-    try:
-        gap = int(value)
-    except ValueError as error:
-        raise ValueError("Enter a whole number of milliseconds.") from error
-
-    if not 0 <= gap <= MAX_INTERVAL_MS:
-        raise ValueError(f"Step gap must be 0 to {MAX_INTERVAL_MS:,} ms.")
-    return gap
-
-
-def run_sequence_cycle(
-    steps: tuple[ClickStep, ...],
-    click_at: Callable[[int, int], None],
-    wait: Callable[[float], bool],
-    wait_after_last: bool = True,
-) -> bool:
-    for index, (x, y, gap_ms) in enumerate(steps):
-        click_at(x, y)
-        if (index < len(steps) - 1 or wait_after_last) and wait(gap_ms / 1000):
-            return False
-    return True
-
-
-def run_keyboard_sequence_cycle(
-    steps: tuple[KeyboardStep, ...],
-    send_input: Callable[[KeyboardTarget], None],
-    wait: Callable[[float], bool],
-    wait_after_last: bool = True,
-) -> bool:
-    for index, (target, gap_ms) in enumerate(steps):
-        send_input(target)
-        if (index < len(steps) - 1 or wait_after_last) and wait(gap_ms / 1000):
-            return False
-    return True
-
-
-class ScreenClicker:
-    def __init__(self, root: tk.Tk) -> None:
-        self.root = root
-        self.root.title("Auto Clicker & Typer")
-        self.root.geometry("620x860")
-        self.root.minsize(540, 760)
-        self.root.configure(bg="#171b19")
-
-        self.clicking = False
-        self.capture_target: str | None = None
-        self.capturing_position = False
-        self.steps: list[ClickStep] = []
-        self.keyboard_steps: list[KeyboardStep] = []
-        self.hotkey_down = False
-        self.action_count = 0
-        self.stop_event = threading.Event()
-        self.mouse_controller = mouse.Controller()
-        self.keyboard_controller = keyboard.Controller()
-        self.hotkey = "f6"
-
-        self.interval_var = tk.StringVar(value="100")
-        self.repeat_times_var = tk.StringVar(value="0")
-        self.random_rate_var = tk.BooleanVar(value=False)
-        self.minimum_rate_var = tk.StringVar(value="5")
-        self.maximum_rate_var = tk.StringVar(value="10")
-        self.action_var = tk.StringVar(value="Mouse click")
-        self.button_var = tk.StringVar(value="Left")
-        self.target_key_var = tk.StringVar(value="A")
-        self.target_text_var = tk.StringVar(value="")
-        self.hotkey_var = tk.StringVar(value="F6")
-        self.status_var = tk.StringVar(value="READY")
-        self.activity_var = tk.StringVar(value="READY  |  PRESS F6 TO START")
-        self.count_var = tk.StringVar(value="0")
-
-        self._configure_styles()
-        self._build_ui()
-        self.root.bind_all("<KeyPress>", self._capture_key)
-        self.root.protocol("WM_DELETE_WINDOW", self._close)
-
-        self.listener = keyboard.Listener(
-            on_press=self._on_key_press,
-            on_release=self._on_key_release,
-        )
-        self.listener.start()
-
-    def _configure_styles(self) -> None:
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure(
-            "Clicker.TCombobox",
-            fieldbackground="#242a26",
-            background="#242a26",
-            foreground="#f0f2ec",
-            arrowcolor="#b7c2ba",
-            bordercolor="#39443d",
-            padding=8,
-        )
-        style.map(
-            "Clicker.TCombobox",
-            fieldbackground=[("readonly", "#242a26")],
-            foreground=[("readonly", "#f0f2ec")],
-        )
-
-    def _build_ui(self) -> None:
-        page = tk.Frame(self.root, bg="#171b19", padx=30, pady=25)
-        page.pack(fill="both", expand=True)
-
-        heading = tk.Frame(page, bg="#171b19")
-        heading.pack(fill="x", pady=(0, 24))
-        tk.Label(
-            heading,
-            text="SCREEN CLICKER",
-            bg="#171b19",
-            fg="#f0f2ec",
-            font=("Segoe UI", 21, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            heading,
-            text="AUTOMATION / WINDOWS",
-            bg="#171b19",
-            fg="#94a198",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", pady=(4, 0))
-
-        settings = tk.Frame(
-            page,
-            bg="#202622",
-            highlightthickness=1,
-            highlightbackground="#343e37",
-            padx=20,
-            pady=18,
-        )
-        settings.pack(fill="x")
-        self.settings_panel = settings
-
-        self._section_label(settings, "CLICK SETTINGS").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 16)
-        )
-        self._field_label(settings, "Interval").grid(row=1, column=0, sticky="w")
-        interval_row = tk.Frame(settings, bg="#202622")
-        interval_row.grid(row=1, column=1, sticky="ew")
-        self.interval_entry = tk.Entry(
-            interval_row,
-            textvariable=self.interval_var,
-            validate="key",
-            validatecommand=(self.root.register(is_interval_input), "%P"),
-            bg="#242a26",
-            fg="#f0f2ec",
-            insertbackground="#d5f36a",
-            relief="flat",
-            font=("Segoe UI", 11),
-            highlightthickness=1,
-            highlightbackground="#39443d",
-            highlightcolor="#d5f36a",
-        )
-        self.interval_entry.pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 8))
-        tk.Label(
-            interval_row,
-            text="ms",
-            bg="#202622",
-            fg="#a9b4ac",
-            font=("Segoe UI", 10),
-        ).pack(side="left")
-
-        self.random_rate_toggle = tk.Checkbutton(
-            settings,
-            text="Random rate",
-            variable=self.random_rate_var,
-            command=self._update_rate_settings,
-            bg="#202622",
-            fg="#e4e9e2",
-            activebackground="#202622",
-            activeforeground="#e4e9e2",
-            selectcolor="#242a26",
-            font=("Segoe UI", 10),
-        )
-        self.random_rate_toggle.grid(row=2, column=0, sticky="w", pady=(17, 0))
-        rate_row = tk.Frame(settings, bg="#202622")
-        rate_row.grid(row=2, column=1, sticky="ew", pady=(17, 0))
-        self.minimum_rate_entry = tk.Entry(
-            rate_row,
-            textvariable=self.minimum_rate_var,
-            validate="key",
-            validatecommand=(self.root.register(is_rate_input), "%P"),
-            bg="#242a26",
-            fg="#f0f2ec",
-            insertbackground="#d5f36a",
-            relief="flat",
-            font=("Segoe UI", 10),
-            width=8,
-        )
-        self.minimum_rate_entry.pack(side="left", ipady=6)
-        tk.Label(rate_row, text="to", bg="#202622", fg="#a9b4ac").pack(
-            side="left", padx=8
-        )
-        self.maximum_rate_entry = tk.Entry(
-            rate_row,
-            textvariable=self.maximum_rate_var,
-            validate="key",
-            validatecommand=(self.root.register(is_rate_input), "%P"),
-            bg="#242a26",
-            fg="#f0f2ec",
-            insertbackground="#d5f36a",
-            relief="flat",
-            font=("Segoe UI", 10),
-            width=8,
-        )
-        self.maximum_rate_entry.pack(side="left", ipady=6)
-        tk.Label(rate_row, text="clicks/sec", bg="#202622", fg="#a9b4ac").pack(
-            side="left", padx=(8, 0)
-        )
-
-        self._field_label(settings, "Repeat times").grid(
-            row=3, column=0, sticky="w", pady=(17, 0)
-        )
-        repeat_row = tk.Frame(settings, bg="#202622")
-        repeat_row.grid(row=3, column=1, sticky="ew", pady=(17, 0))
-        self.repeat_times_entry = tk.Entry(
-            repeat_row,
-            textvariable=self.repeat_times_var,
-            validate="key",
-            validatecommand=(self.root.register(is_repeat_input), "%P"),
-            bg="#242a26",
-            fg="#f0f2ec",
-            insertbackground="#d5f36a",
-            relief="flat",
-            font=("Segoe UI", 10),
-            width=10,
-        )
-        self.repeat_times_entry.pack(side="left", ipady=6)
-        tk.Label(
-            repeat_row,
-            text="(0 = indefinitely)",
-            bg="#202622",
-            fg="#a9b4ac",
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(8, 0))
-
-        self._field_label(settings, "Action").grid(row=4, column=0, sticky="w", pady=(17, 0))
-        self.action_picker = ttk.Combobox(
-            settings,
-            textvariable=self.action_var,
-            values=("Mouse click", "Mouse sequence", "Keyboard key", "Keyboard text"),
-            state="readonly",
-            style="Clicker.TCombobox",
-            font=("Segoe UI", 10),
-        )
-        self.action_picker.grid(row=4, column=1, sticky="ew", pady=(17, 0))
-        self.action_picker.bind("<<ComboboxSelected>>", self._update_action_settings)
-
-        self.mouse_button_label = self._field_label(settings, "Mouse button")
-        self.mouse_button_label.grid(row=5, column=0, sticky="w", pady=(17, 0))
-        self.button_picker = ttk.Combobox(
-            settings,
-            textvariable=self.button_var,
-            values=("Left", "Right", "Middle"),
-            state="readonly",
-            style="Clicker.TCombobox",
-            font=("Segoe UI", 10),
-        )
-        self.button_picker.grid(row=5, column=1, sticky="ew", pady=(17, 0))
-
-        self.target_key_label = self._field_label(settings, "Keyboard key")
-        self.target_key_label.grid(row=6, column=0, sticky="w", pady=(17, 0))
-        self.target_key_button = tk.Button(
-            settings,
-            textvariable=self.target_key_var,
-            command=self._begin_target_capture,
-            bg="#242a26",
-            fg="#d5f36a",
-            activebackground="#303a32",
-            activeforeground="#e5f9a1",
-            relief="flat",
-            padx=14,
-            pady=7,
-            font=("Segoe UI", 10, "bold"),
-            cursor="hand2",
-        )
-        self.target_key_button.grid(row=6, column=1, sticky="w", pady=(17, 0))
-
-        self.target_text_label = self._field_label(settings, "Text to add")
-        self.target_text_label.grid(row=7, column=0, sticky="w", pady=(17, 0))
-        self.target_text_entry = tk.Entry(
-            settings,
-            textvariable=self.target_text_var,
-            bg="#242a26",
-            fg="#f0f2ec",
-            insertbackground="#d5f36a",
-            relief="flat",
-            font=("Segoe UI", 11),
-            highlightthickness=1,
-            highlightbackground="#39443d",
-            highlightcolor="#d5f36a",
-        )
-        self.target_text_entry.grid(row=7, column=1, sticky="ew", pady=(17, 0), ipady=8)
-
-        settings.grid_columnconfigure(1, weight=1)
-        self._build_sequence_ui(page)
-        self._build_keyboard_sequence_ui(page)
-
-        hotkey_row = tk.Frame(page, bg="#171b19")
-        hotkey_row.pack(fill="x", pady=(22, 20))
-        hotkey_text = tk.Frame(hotkey_row, bg="#171b19")
-        hotkey_text.pack(side="left", fill="x", expand=True)
-        self._field_label(hotkey_text, "Global toggle key").pack(anchor="w")
-        tk.Label(
-            hotkey_text,
-            text="Press it from any window to start or stop",
-            bg="#171b19",
-            fg="#94a198",
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(3, 0))
-        self.hotkey_button = tk.Button(
-            hotkey_row,
-            textvariable=self.hotkey_var,
-            command=self._begin_hotkey_capture,
-            bg="#242a26",
-            fg="#d5f36a",
-            activebackground="#303a32",
-            activeforeground="#e5f9a1",
-            relief="flat",
-            padx=18,
-            pady=9,
-            font=("Segoe UI", 10, "bold"),
-            cursor="hand2",
-        )
-        self.hotkey_button.pack(side="right")
-
-        self.action_button = tk.Button(
-            page,
-            text="START CLICKING",
-            command=self.toggle_clicking,
-            bg="#d5f36a",
-            fg="#1a2118",
-            activebackground="#e2f995",
-            activeforeground="#1a2118",
-            relief="flat",
-            pady=13,
-            font=("Segoe UI", 11, "bold"),
-            cursor="hand2",
-        )
-        self.action_button.pack(fill="x")
-
-        self.activity_banner = tk.Label(
-            page,
-            textvariable=self.activity_var,
-            bg="#263329",
-            fg="#d5f36a",
-            pady=10,
-            font=("Segoe UI", 12, "bold"),
-        )
-        self.activity_banner.pack(fill="x", pady=(0, 8))
-
-        footer = tk.Frame(page, bg="#171b19")
-        footer.pack(fill="x", pady=(20, 0))
-        status = tk.Frame(footer, bg="#171b19")
-        status.pack(side="left")
-        tk.Label(
-            status,
-            textvariable=self.status_var,
-            bg="#171b19",
-            fg="#d5f36a",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            status,
-            text="STATUS",
-            bg="#171b19",
-            fg="#849087",
-            font=("Segoe UI", 8),
-        ).pack(anchor="w", pady=(3, 0))
-        counter = tk.Frame(footer, bg="#171b19")
-        counter.pack(side="right")
-        tk.Label(
-            counter,
-            textvariable=self.count_var,
-            bg="#171b19",
-            fg="#f0f2ec",
-            font=("Segoe UI", 18, "bold"),
-        ).pack(anchor="e")
-        tk.Label(
-            counter,
-            text="ACTIONS",
-            bg="#171b19",
-            fg="#849087",
-            font=("Segoe UI", 8),
-        ).pack(anchor="e")
-
-        self._update_action_settings()
-        self._update_rate_settings()
-
-    def _build_sequence_ui(self, page: tk.Frame) -> None:
-        self.steps_panel = tk.Frame(
-            page,
-            bg="#202622",
-            highlightthickness=1,
-            highlightbackground="#343e37",
-            padx=16,
-            pady=14,
-        )
-        panel_heading = tk.Frame(self.steps_panel, bg="#202622")
-        panel_heading.pack(fill="x", pady=(0, 10))
-        self._section_label(panel_heading, "CLICK ORDER").pack(side="left")
-        tk.Button(
-            panel_heading,
-            text="ADD POSITION / F8",
-            command=self._begin_position_capture,
-            bg="#303a32",
-            fg="#d5f36a",
-            activebackground="#3c493e",
-            activeforeground="#e5f9a1",
-            relief="flat",
-            padx=10,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="right")
-
-        list_frame = tk.Frame(self.steps_panel, bg="#202622")
-        list_frame.pack(fill="x")
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical")
-        self.steps_list = tk.Listbox(
-            list_frame,
-            height=4,
-            bg="#242a26",
-            fg="#f0f2ec",
-            selectbackground="#46563b",
-            selectforeground="#ffffff",
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground="#39443d",
-            font=("Consolas", 10),
-            activestyle="none",
-            exportselection=False,
-            yscrollcommand=scrollbar.set,
-        )
-        scrollbar.configure(command=self.steps_list.yview)
-        self.steps_list.pack(side="left", fill="x", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        step_actions = tk.Frame(self.steps_panel, bg="#202622")
-        step_actions.pack(fill="x", pady=(9, 0))
-        for label, command in (
-            ("REMOVE", self._remove_step),
-            ("MOVE UP", lambda: self._move_step(-1)),
-            ("MOVE DOWN", lambda: self._move_step(1)),
-            ("SET GAP", self._edit_step_gap),
-        ):
-            tk.Button(
-                step_actions,
-                text=label,
-                command=command,
-                bg="#303a32",
-                fg="#e4e9e2",
-                activebackground="#3c493e",
-                activeforeground="#ffffff",
-                relief="flat",
-                padx=8,
-                pady=6,
-                font=("Segoe UI", 8, "bold"),
-                cursor="hand2",
-            ).pack(side="left", padx=(0, 6))
-        tk.Label(
-            self.steps_panel,
-            text="Move the cursor to a target, then press F8 to add it. Gap is the wait after that click.",
-            bg="#202622",
-            fg="#94a198",
-            font=("Segoe UI", 8),
-        ).pack(anchor="w", pady=(9, 0))
-
-    def _build_keyboard_sequence_ui(self, page: tk.Frame) -> None:
-        self.keyboard_steps_panel = tk.Frame(
-            page,
-            bg="#202622",
-            highlightthickness=1,
-            highlightbackground="#343e37",
-            padx=16,
-            pady=14,
-        )
-        panel_heading = tk.Frame(self.keyboard_steps_panel, bg="#202622")
-        panel_heading.pack(fill="x", pady=(0, 10))
-        self._section_label(panel_heading, "KEYBOARD ORDER").pack(side="left")
-        add_actions = tk.Frame(panel_heading, bg="#202622")
-        add_actions.pack(side="right")
-        for label, command in (
-            ("ADD TEXT", self._add_keyboard_text_step),
-            ("ADD ENTER", self._add_keyboard_enter_step),
-        ):
-            tk.Button(
-                add_actions,
-                text=label,
-                command=command,
-                bg="#303a32",
-                fg="#d5f36a",
-                activebackground="#3c493e",
-                activeforeground="#e5f9a1",
-                relief="flat",
-                padx=10,
-                pady=6,
-                font=("Segoe UI", 9, "bold"),
-                cursor="hand2",
-            ).pack(side="left", padx=(0, 6))
-
-        list_frame = tk.Frame(self.keyboard_steps_panel, bg="#202622")
-        list_frame.pack(fill="x")
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical")
-        self.keyboard_steps_list = tk.Listbox(
-            list_frame,
-            height=4,
-            bg="#242a26",
-            fg="#f0f2ec",
-            selectbackground="#46563b",
-            selectforeground="#ffffff",
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground="#39443d",
-            font=("Consolas", 10),
-            activestyle="none",
-            exportselection=False,
-            yscrollcommand=scrollbar.set,
-        )
-        scrollbar.configure(command=self.keyboard_steps_list.yview)
-        self.keyboard_steps_list.pack(side="left", fill="x", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        step_actions = tk.Frame(self.keyboard_steps_panel, bg="#202622")
-        step_actions.pack(fill="x", pady=(9, 0))
-        for label, command in (
-            ("REMOVE", self._remove_keyboard_step),
-            ("MOVE UP", lambda: self._move_keyboard_step(-1)),
-            ("MOVE DOWN", lambda: self._move_keyboard_step(1)),
-            ("SET GAP", self._edit_keyboard_step_gap),
-        ):
-            tk.Button(
-                step_actions,
-                text=label,
-                command=command,
-                bg="#303a32",
-                fg="#e4e9e2",
-                activebackground="#3c493e",
-                activeforeground="#ffffff",
-                relief="flat",
-                padx=8,
-                pady=6,
-                font=("Segoe UI", 8, "bold"),
-                cursor="hand2",
-            ).pack(side="left", padx=(0, 6))
-        tk.Label(
-            self.keyboard_steps_panel,
-            text="Add text from the field above or add an Enter key. Each step's gap also applies after the final step.",
-            bg="#202622",
-            fg="#94a198",
-            font=("Segoe UI", 8),
-        ).pack(anchor="w", pady=(9, 0))
-
-    @staticmethod
-    def _section_label(parent: tk.Widget, text: str) -> tk.Label:
-        return tk.Label(
-            parent,
-            text=text,
-            bg="#202622",
-            fg="#d5f36a",
-            font=("Segoe UI", 9, "bold"),
-        )
-
-    @staticmethod
-    def _field_label(parent: tk.Widget, text: str) -> tk.Label:
-        return tk.Label(
-            parent,
-            text=text,
-            bg=parent.cget("bg"),
-            fg="#e4e9e2",
-            font=("Segoe UI", 10),
-        )
-
-    def _begin_hotkey_capture(self) -> None:
-        self.capture_target = "hotkey"
-        self.hotkey_var.set("PRESS KEY")
-        self.hotkey_button.configure(fg="#ffffff")
-        self._update_rate_settings()
-        self.hotkey_button.focus_set()
-
-    def _begin_target_capture(self) -> None:
-        self.capture_target = "target"
-        self.target_key_var.set("PRESS KEY")
-        self.target_key_button.configure(fg="#ffffff")
-        self._update_rate_settings()
-        self.target_key_button.focus_set()
-
-    def _capture_key(self, event: tk.Event) -> str | None:
-        if self.capture_target is None:
-            return None
-        target = self.capture_target
-        self.capture_target = None
-        normalized = normalize_key(event.keysym)
-        if target == "hotkey":
-            self.hotkey = normalized
-            self.hotkey_var.set(self._format_key_name(normalized))
-            self.hotkey_button.configure(fg="#d5f36a")
-        else:
-            try:
-                key_from_name(normalized)
-            except ValueError as error:
-                self.target_key_var.set("A")
-                self.target_key_button.configure(fg="#d5f36a")
-                self._restore_interval_entry()
-                messagebox.showerror("Unsupported key", str(error), parent=self.root)
-                return "break"
-            self.target_key_var.set(self._format_key_name(normalized))
-            self.target_key_button.configure(fg="#d5f36a")
-        self._restore_interval_entry()
-        self.hotkey_down = normalized == self.hotkey
-        return "break"
-
-    def _restore_interval_entry(self) -> None:
-        self._update_rate_settings()
-
-    def _update_rate_settings(self) -> None:
-        capturing_key = self.capture_target is not None
-        random_rate = self.random_rate_var.get()
-        self.random_rate_toggle.configure(
-            state="disabled" if self.clicking or capturing_key else "normal"
-        )
-        self.interval_entry.configure(
-            state=(
-                "disabled"
-                if self.clicking or capturing_key or random_rate
-                else "normal"
-            )
-        )
-        rate_state = "normal" if random_rate and not self.clicking else "disabled"
-        self.minimum_rate_entry.configure(state=rate_state)
-        self.maximum_rate_entry.configure(state=rate_state)
-        self.repeat_times_entry.configure(
-            state="disabled" if self.clicking or capturing_key else "normal"
-        )
-
-    @staticmethod
-    def _format_key_name(key_name: str) -> str:
-        return key_name.upper() if key_name.isalnum() else key_name
-
-    def _update_action_settings(self, _event: tk.Event | None = None) -> None:
-        action = self.action_var.get()
-        if action in ("Mouse click", "Mouse sequence"):
-            self.mouse_button_label.grid()
-            self.button_picker.grid()
-            self.target_key_label.grid_remove()
-            self.target_key_button.grid_remove()
-            self.target_text_label.grid_remove()
-            self.target_text_entry.grid_remove()
-        elif action == "Keyboard text":
-            self.mouse_button_label.grid_remove()
-            self.button_picker.grid_remove()
-            self.target_key_label.grid_remove()
-            self.target_key_button.grid_remove()
-            self.target_text_label.grid()
-            self.target_text_entry.grid()
-        else:
-            self.mouse_button_label.grid_remove()
-            self.button_picker.grid_remove()
-            self.target_key_label.grid()
-            self.target_key_button.grid()
-            self.target_text_label.grid_remove()
-            self.target_text_entry.grid_remove()
-        if action == "Mouse sequence":
-            self.steps_panel.pack(fill="x", pady=(16, 0), after=self.settings_panel)
-        else:
-            self.steps_panel.pack_forget()
-        if action == "Keyboard text":
-            self.keyboard_steps_panel.pack(
-                fill="x", pady=(16, 0), after=self.settings_panel
-            )
-        else:
-            self.keyboard_steps_panel.pack_forget()
-
-    def _begin_position_capture(self) -> None:
-        self.capturing_position = True
-        self.status_var.set("MOVE CURSOR, PRESS F8")
-
-    def _capture_position_from_hotkey(self) -> None:
-        self.capturing_position = False
-        x, y = self.mouse_controller.position
-        self.root.after(0, self._add_position, x, y)
-
-    def _add_position(self, x: int, y: int) -> None:
+def key_label(name):
+    return "Space" if name == " " else name.upper().replace("_", " ")
+
+
+def badge(glyph, color=LILAC, size=19):
+    item = label("")
+    item.setPixmap(icon(glyph, color).pixmap(size, size))
+    item.setFixedSize(size, size)
+    return item
+
+
+class ScreenClicker(QMainWindow):
+    def __init__(self, *, shortcuts=None, runner=None, profiles=None, smoke=False):
+        super().__init__()
+        self.setWindowTitle("Auto Clicker")
+        self.runner = runner or Runner()
+        self.shortcuts = shortcuts or Shortcuts()
+        path = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+        self.profiles = profiles or Profiles(Path(path) / "profiles.json")
+        self.profile_name = ""
+        self.hotkey, self.key = "f6", "a"
+        self.capture = ""
+        self.running = False
+        self.issue = ""
+        self.last_state = ""
+        self.auto_minimized = False
+        self._last_render = None
+        self._build()
+        self.click_type.currentIndexChanged.connect(self._rate)
+        self._sync()
+        self._render(Snapshot())
+        self.setMinimumSize(745, 425)
+        self.resize(840, min(650, max(425, self.screen().availableGeometry().height() - 65)))
+        self.setFocus()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        if not smoke:
+            self._connect()
+            self.timer.start(25)
+        QApplication.instance().installEventFilter(self)
+
+    @property
+    def mode(self):
+        return MODES[self.modes.index()]
+
+    def _build(self):
+        page, layout = panel("page", spacing=0)
+        self.setCentralWidget(page)
+        bar, header = panel(padding=(24, 18, 24, 17), horizontal=True)
+        logo = label("")
+        logo.setPixmap(QPixmap(str(ASSETS / "icon.png")).scaled(35, 35, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        header.addWidget(logo)
+        header.addWidget(label("Auto Clicker", "title"))
+        header.addStretch()
+        self.profile_btn = button("Profiles", "folder", name="profiles")
+        self.profile_menu = QMenu(self)
+        self.profile_menu.aboutToShow.connect(self._profiles_menu)
+        self.profile_btn.setMenu(self.profile_menu)
+        header.addWidget(self.profile_btn)
+        self.pin = button("", "pin", self._pin, name="tool", tip="Always on top")
+        self.pin.setCheckable(True)
+        header.addWidget(self.pin)
+        self.help = button("", "help", self._help, name="tool", tip="Shortcuts and help")
+        header.addWidget(self.help)
+        layout.addWidget(bar)
+
+        self.notice = label("", "notice")
+        self.notice.setWordWrap(True)
+        self.notice.hide()
+        self.notice_bar, notice_layout = panel(padding=(24, 0, 24, 10), horizontal=True)
+        self.retry = button("Retry", "reset", self._connect)
+        notice_layout.addWidget(self.notice, 1)
+        notice_layout.addWidget(self.retry)
+        self.notice_bar.hide()
+        layout.addWidget(self.notice_bar)
+
+        self.modes = Segments([("Mouse click", "mouse"), ("Mouse path", "path"),
+                               ("Repeat key", "keyboard"), ("Type text", "text")], "modes")
+        self.modes.changed.connect(self._sync)
+        nav, nav_layout = panel(padding=(24, 0, 24, 15))
+        nav_layout.addWidget(self.modes)
+        layout.addWidget(nav)
+        self.content, columns = panel(padding=(24, 0, 24, 19), spacing=15, horizontal=True)
+        columns.addWidget(self._main_card(), 5)
+        columns.addWidget(self._session_card(), 3)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.content)
+        layout.addWidget(scroll, 1)
+        self.scroll = scroll
+        layout.addWidget(self._footer())
+
+    def _main_card(self):
+        card, controls = panel("card", 20, 13)
+        self.mouse_button = Choice([("Left", "left"), ("Right", "right"), ("Middle", "mouse")])
+        self.click_type = Choice([("Single click", "click"), ("Double click", "double")])
+        self.mouse_options = row((field("Mouse button", self.mouse_button), 1),
+                                 (field("Click type", self.click_type), 1), gap=16)
+        controls.addWidget(self.mouse_options)
+        self.where = Segments([("Follow cursor", "cursor"), ("Fixed point", "target")])
+        self.where.changed.connect(self._sync)
+        self.where_field = field("Click position", self.where)
+        controls.addWidget(self.where_field)
+        self.x, self.y = Number(""), Number("")
+        for axis, number in (("X", self.x), ("Y", self.y)):
+            number.setAccessibleName(axis)
+            number.edit.setPlaceholderText(axis)
+        self.coords = row(label("X", "muted"), (self.x, 1), label("Y", "muted"), (self.y, 1),
+                          button("Pick point   F8", "target", lambda: self._begin("point")))
+        controls.addWidget(self.coords)
+        self.key_btn = button("A", "keyboard", lambda: self._begin("key"), name="key")
+        self.key_panel, key_layout = panel()
+        key_layout.addWidget(field("Key to repeat", self.key_btn))
+        key_layout.addWidget(label("Click the key above, then press a new key to assign it.", "muted"))
+        controls.addWidget(self.key_panel)
+        self.path, self.text = StepEditor(True), StepEditor(False)
+        self.path.pick.connect(lambda: self._begin("step"))
+        for editor in (self.path, self.text):
+            editor.warning.connect(self._message)
+            controls.addWidget(editor, 1)
+        controls.addStretch()
+        controls.addWidget(separator())
+        self.timing = Segments([("Fixed", ""), ("Random", "")], "smallSegments")
+        self.timing.setFixedWidth(167)
+        self.timing.changed.connect(self._sync)
+        self.timing_label = label("Interval", "field")
+        controls.addWidget(row(badge("clock"), self.timing_label, None, self.timing, gap=7))
+        self.interval = Number(100, "ms")
+        self.interval.setAccessibleName("Interval in milliseconds")
+        self.interval.edit.textChanged.connect(self._rate)
+        self.speed_label = label("", "rate")
+        self.speed_label.setMinimumWidth(130)
+        self.interval_row = row((self.interval, 1), badge("speed"), self.speed_label)
+        controls.addWidget(self.interval_row)
+        self.quick = []
+        for ms in (50, 100, 250, 500, 1000):
+            preset = button("1 s" if ms == 1000 else f"{ms} ms", name="preset")
+            preset.setCheckable(True)
+            preset.clicked.connect(lambda _, value=ms: self._preset(value))
+            self.quick.append((preset, ms))
+        self.presets = row(*[(btn, 1) for btn, _ in self.quick], gap=8)
+        controls.addWidget(self.presets)
+        self.minimum, self.maximum = Number(5, "min"), Number(10, "max")
+        self.minimum.setAccessibleName("Minimum actions per second")
+        self.maximum.setAccessibleName("Maximum actions per second")
+        self.rate_range = row((self.minimum, 1), label("to", "muted"), (self.maximum, 1))
+        controls.addWidget(self.rate_range)
+        self.timing_hint = label("", "muted")
+        self.timing_hint.setToolTip("A full sequence counts as one cycle. The final delay is skipped after the last cycle.")
+        controls.addWidget(self.timing_hint)
+        return card
+
+    def _session_card(self):
+        card, controls = panel("card", 20, 12)
+        self.repeat_mode = Choice([("Until stopped", "infinite"), ("Set count", "loop")])
+        self.repeat_mode.currentIndexChanged.connect(self._sync)
+        controls.addWidget(field("Repeat", self.repeat_mode))
+        self.repeats = Number(10, "cycles", 1, (1, 999999999))
+        self.repeats.setAccessibleName("Number of cycles")
+        controls.addWidget(self.repeats)
+        self.delay = Number(3, "sec", 1)
+        controls.addWidget(field("Start delay", self.delay))
+        self.delay.setToolTip("Countdown before the first action (0–60 seconds)")
+        self.minimize = QCheckBox("Minimize on start")
+        self.minimize.setCursor(Qt.PointingHandCursor)
+        controls.addWidget(self.minimize)
+        controls.addStretch()
+        controls.addWidget(separator())
+        controls.addWidget(row(badge("keyboard"), label("Shortcuts", "field"), None, gap=7))
+        self.hotkey_btn = button("F6", handler=lambda: self._begin("hotkey"), name="key",
+                                 tip="Change the start and stop shortcut")
+        self.hotkey_btn.setMinimumWidth(56)
+        controls.addWidget(row(label("Start / stop", "muted"), None, self.hotkey_btn))
+        esc = label("Esc", "keycap")
+        esc.setAlignment(Qt.AlignCenter)
+        controls.addWidget(row(label("Emergency stop", "muted"), None, esc))
+        return card
+
+    def _footer(self):
+        footer, controls = panel("footer", (25, 15, 25, 16), 21, horizontal=True)
+        self.status = label("", "stat")
+        self.dot = label("●")
+        self.status_hint = label("", "caption")
+        status, stack = panel(spacing=3)
+        stack.addWidget(row(self.dot, self.status, None, gap=8))
+        stack.addWidget(self.status_hint)
+        status.setMinimumWidth(132)
+        controls.addWidget(status)
+        controls.addWidget(separator(True))
+        self.actions, self.cycles, self.time = (label("", "stat") for _ in range(3))
+        for title, value in (("Actions", self.actions), ("Cycles", self.cycles), ("Elapsed", self.time)):
+            item, stack = panel(spacing=3)
+            stack.addWidget(label(title, "caption"))
+            stack.addWidget(value)
+            item.setMinimumWidth(73)
+            controls.addWidget(item)
+        controls.addStretch()
+        self.run = button("Start", "play", self.toggle, name="run", size=19)
+        self.run.setCheckable(True)
+        self.run.setFocusPolicy(Qt.NoFocus)
+        controls.addWidget(self.run)
+        return footer
+
+    def _pin(self, on):
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
+        self.pin.setIcon(icon("pin", LILAC if on else "#D3D4E2"))
+        self.show()
+
+    def _preset(self, ms):
+        self.interval.set(ms)
+        self._rate()
+
+    def _rate(self):
         try:
-            gap_ms = validate_interval(self.interval_var.get())
+            ms = validate_interval(self.interval.text())
         except ValueError:
-            gap_ms = 100
-        self.steps.append((x, y, gap_ms))
-        self._refresh_steps(len(self.steps) - 1)
-        self.status_var.set(f"POSITION {len(self.steps)} ADDED")
+            ms = 0
+        for btn, value in self.quick:
+            btn.setChecked(ms == value)
+        unit = "keys" if self.mode == "key" else "actions" if self.click_type.currentIndex() else "clicks"
+        self.speed_label.setText(f"{1000/ms:.3g} {unit}/sec" if ms else "10–3,600,000 ms")
 
-    def _refresh_steps(self, selected_index: int | None = None) -> None:
-        self.steps_list.delete(0, tk.END)
-        for index, (x, y, gap_ms) in enumerate(self.steps, start=1):
-            self.steps_list.insert(
-                tk.END,
-                f"{index:02d}  |  X {x:>5}  Y {y:>5}  |  wait {gap_ms} ms",
-            )
-        if selected_index is not None and self.steps:
-            selected_index = min(max(selected_index, 0), len(self.steps) - 1)
-            self.steps_list.selection_set(selected_index)
-            self.steps_list.activate(selected_index)
-
-    def _selected_step_index(self) -> int | None:
-        selection = self.steps_list.curselection()
-        return selection[0] if selection else None
-
-    def _remove_step(self) -> None:
-        index = self._selected_step_index()
-        if index is None:
-            return
-        self.steps.pop(index)
-        self._refresh_steps(index)
-
-    def _move_step(self, offset: int) -> None:
-        index = self._selected_step_index()
-        if index is None:
-            return
-        new_index = index + offset
-        if not 0 <= new_index < len(self.steps):
-            return
-        self.steps[index], self.steps[new_index] = self.steps[new_index], self.steps[index]
-        self._refresh_steps(new_index)
-
-    def _edit_step_gap(self) -> None:
-        index = self._selected_step_index()
-        if index is None:
-            return
-        gap_ms = simpledialog.askinteger(
-            "Step gap",
-            "Milliseconds to wait after this click:",
-            initialvalue=self.steps[index][2],
-            minvalue=0,
-            maxvalue=MAX_INTERVAL_MS,
-            parent=self.root,
+    def _sync(self):
+        sequence = self.mode in ("sequence", "text")
+        random = self.timing.index() == 1
+        self.where_field.setVisible(self.mode == "click")
+        self.coords.setVisible(self.mode == "click" and self.where.index() == 1)
+        self.mouse_options.setVisible(self.mode in ("click", "sequence"))
+        self.key_panel.setVisible(self.mode == "key")
+        self.path.setVisible(self.mode == "sequence")
+        self.text.setVisible(self.mode == "text")
+        self.timing.group.button(0).setText("Step gaps" if sequence else "Fixed")
+        self.interval_row.setVisible(not sequence and not random)
+        self.presets.setVisible(not sequence and not random)
+        self.timing_label.setText("Actions per second" if random else "Timing" if sequence else "Interval")
+        self.rate_range.setVisible(random)
+        self.timing_hint.setVisible(random or self.mode == "text")
+        self.timing_hint.setText(
+            "Random rates override all step gaps." if sequence and random else
+            "Double-click a step to change its text or delay." if sequence else
+            "A new rate is chosen after each action."
         )
-        if gap_ms is None:
-            return
-        gap_ms = validate_gap(str(gap_ms))
-        x, y, _ = self.steps[index]
-        self.steps[index] = (x, y, gap_ms)
-        self._refresh_steps(index)
+        self.repeats.setVisible(self.repeat_mode.currentIndex() == 1)
+        self._rate()
+        self._message("")
 
-    def _add_keyboard_text_step(self) -> None:
-        text = self.target_text_var.get()
-        if not text:
-            self.status_var.set("ENTER TEXT")
-            messagebox.showerror(
-                "No text",
-                "Enter text to add to the keyboard order.",
-                parent=self.root,
-            )
-            return
-        try:
-            gap_ms = validate_interval(self.interval_var.get())
-        except ValueError:
-            gap_ms = 100
-        self.keyboard_steps.append((text, gap_ms))
-        self._refresh_keyboard_steps(len(self.keyboard_steps) - 1)
-        self.status_var.set(f"KEYBOARD STEP {len(self.keyboard_steps)} ADDED")
-
-    def _add_keyboard_enter_step(self) -> None:
-        try:
-            gap_ms = validate_interval(self.interval_var.get())
-        except ValueError:
-            gap_ms = 100
-        self.keyboard_steps.append((keyboard.Key.enter, gap_ms))
-        self._refresh_keyboard_steps(len(self.keyboard_steps) - 1)
-        self.status_var.set(f"KEYBOARD STEP {len(self.keyboard_steps)} ADDED")
-
-    def _refresh_keyboard_steps(self, selected_index: int | None = None) -> None:
-        self.keyboard_steps_list.delete(0, tk.END)
-        for index, (target, gap_ms) in enumerate(self.keyboard_steps, start=1):
-            if isinstance(target, str):
-                step_text = repr(target)
-                if len(step_text) > 42:
-                    step_text = f"{step_text[:39]}..."
-                description = f"TEXT {step_text}"
-            else:
-                description = "ENTER"
-            self.keyboard_steps_list.insert(
-                tk.END,
-                f"{index:02d}  |  {description}  |  wait {gap_ms} ms",
-            )
-        if selected_index is not None and self.keyboard_steps:
-            selected_index = min(max(selected_index, 0), len(self.keyboard_steps) - 1)
-            self.keyboard_steps_list.selection_set(selected_index)
-            self.keyboard_steps_list.activate(selected_index)
-
-    def _selected_keyboard_step_index(self) -> int | None:
-        selection = self.keyboard_steps_list.curselection()
-        return selection[0] if selection else None
-
-    def _remove_keyboard_step(self) -> None:
-        index = self._selected_keyboard_step_index()
-        if index is None:
-            return
-        self.keyboard_steps.pop(index)
-        self._refresh_keyboard_steps(index)
-
-    def _move_keyboard_step(self, offset: int) -> None:
-        index = self._selected_keyboard_step_index()
-        if index is None:
-            return
-        new_index = index + offset
-        if not 0 <= new_index < len(self.keyboard_steps):
-            return
-        self.keyboard_steps[index], self.keyboard_steps[new_index] = (
-            self.keyboard_steps[new_index],
-            self.keyboard_steps[index],
+    def plan(self):
+        rates = validate_rate_range(self.minimum.text(), self.maximum.text()) if self.timing.index() else None
+        interval = 100
+        if not rates and self.mode in ("click", "key"):
+            interval = validate_interval(self.interval.text())
+        repeats = 0
+        if self.repeat_mode.currentIndex():
+            repeats = validate_repeat_times(self.repeats.text())
+            if repeats == 0:
+                raise ValueError("Choose at least one cycle or select Until stopped.")
+        delay = self.delay.text()
+        if not delay or not is_interval_input(delay):
+            raise ValueError("Enter a start delay of 0 to 60 whole seconds.")
+        position = None
+        if self.mode == "click" and self.where.index():
+            position = (coordinate(self.x.text()), coordinate(self.y.text()))
+        if self.mode == "text" and self.text.entry.text():
+            raise ValueError("Add the text to the list or clear the draft before continuing.")
+        plan = Plan(
+            mode=self.mode, interval_ms=interval, repeats=repeats, delay_s=int(delay), rates=rates,
+            button=BUTTONS[self.mouse_button.currentIndex()], clicks=self.click_type.currentIndex() + 1,
+            position=position, key=self.key, hotkey=self.hotkey,
+            positions=tuple(self.path.steps) if self.mode == "sequence" else (),
+            texts=tuple(self.text.steps) if self.mode == "text" else (),
         )
-        self._refresh_keyboard_steps(new_index)
+        plan.validate()
+        return plan
 
-    def _edit_keyboard_step_gap(self) -> None:
-        index = self._selected_keyboard_step_index()
-        if index is None:
-            return
-        target, current_gap = self.keyboard_steps[index]
-        gap_ms = simpledialog.askinteger(
-            "Step gap",
-            "Milliseconds to wait after this keyboard step:",
-            initialvalue=current_gap,
-            minvalue=0,
-            maxvalue=MAX_INTERVAL_MS,
-            parent=self.root,
-        )
-        if gap_ms is None:
-            return
-        gap_ms = validate_gap(str(gap_ms))
-        self.keyboard_steps[index] = (target, gap_ms)
-        self._refresh_keyboard_steps(index)
+    def apply_plan(self, plan):
+        plan.validate()
+        self.modes.select(MODES.index(plan.mode))
+        self.mouse_button.setCurrentIndex(BUTTONS.index(plan.button))
+        self.click_type.setCurrentIndex(plan.clicks - 1)
+        self.where.select(int(plan.position is not None))
+        self.x.set(plan.position[0] if plan.position else "")
+        self.y.set(plan.position[1] if plan.position else "")
+        self.timing.select(int(plan.rates is not None))
+        self.minimum.set((plan.rates or (5, 10))[0])
+        self.maximum.set((plan.rates or (5, 10))[1])
+        self.interval.set(plan.interval_ms)
+        self.repeat_mode.setCurrentIndex(int(bool(plan.repeats)))
+        self.repeats.set(plan.repeats or 10)
+        self.delay.set(plan.delay_s)
+        self.key, self.hotkey = normalize_key(plan.key), normalize_key(plan.hotkey)
+        self.text.entry.clear()
+        for editor, steps in ((self.path, plan.positions), (self.text, plan.texts)):
+            editor.steps = list(steps)
+            editor.refresh()
+        self._sync()
+        self._end_capture()
 
-    @staticmethod
-    def _pynput_key_name(key: keyboard.Key | keyboard.KeyCode) -> str | None:
-        if isinstance(key, keyboard.KeyCode):
-            return normalize_key(key.char) if key.char else None
-        return normalize_key(key.name) if key.name else None
-
-    def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode) -> None:
-        key_name = self._pynput_key_name(key)
-        if self.capturing_position:
-            if key_name == "f8":
-                self._capture_position_from_hotkey()
-            return
-        if self.capture_target is not None or self.hotkey_down:
-            return
-        if key_name == self.hotkey:
-            self.hotkey_down = True
-            self.root.after(0, self.toggle_clicking)
-
-    def _on_key_release(self, key: keyboard.Key | keyboard.KeyCode) -> None:
-        if self._pynput_key_name(key) == self.hotkey:
-            self.hotkey_down = False
-
-    def toggle_clicking(self) -> None:
-        if self.clicking:
-            self.stop_clicking()
-        else:
-            self.start_clicking()
-
-    def start_clicking(self) -> None:
-        action = self.action_var.get()
+    def _profiles_menu(self):
+        menu = self.profile_menu
+        menu.clear()
+        menu.addAction(icon("save"), "Save profile…", self._save)
+        menu.addAction(icon("reset"), "Reset to defaults", lambda: self._load(""))
         try:
-            repeat_times = validate_repeat_times(self.repeat_times_var.get())
-        except ValueError as error:
-            self.status_var.set("CHECK REPEAT TIMES")
-            messagebox.showerror("Invalid repeat times", str(error), parent=self.root)
+            names = self.profiles.names()
+        except (ValueError, OSError) as exc:
+            self._message(str(exc))
             return
+        if names:
+            menu.addSeparator()
+            menu.addAction("Load profile").setEnabled(False)
+            for name in names:
+                menu.addAction(name.replace("&", "&&"), lambda n=name: self._load(n))
+            menu.addSeparator()
+            delete = menu.addMenu(icon("trash"), "Delete profile")
+            for name in names:
+                delete.addAction(name.replace("&", "&&"), lambda n=name: self._delete(n))
 
-        rate_range: tuple[float, float] | None = None
-        if self.random_rate_var.get():
-            try:
-                rate_range = validate_rate_range(
-                    self.minimum_rate_var.get(),
-                    self.maximum_rate_var.get(),
-                )
-            except ValueError as error:
-                self.status_var.set("CHECK RANDOM RATE")
-                messagebox.showerror("Invalid random rate", str(error), parent=self.root)
+    def _save(self):
+        try:
+            plan = self.plan()
+            name, ok = QInputDialog.getText(
+                self, "Save profile", "Name for this mode and its settings\n"
+                "Text steps are saved as plain text on this computer.",
+                text=self.profile_name,
+            )
+            name = name.strip()
+            if not ok:
                 return
-            interval = 0
-        elif action in ("Mouse sequence", "Keyboard text"):
-            interval = 0
-        else:
-            try:
-                interval = validate_interval(self.interval_var.get())
-            except ValueError as error:
-                self.status_var.set("CHECK INTERVAL")
-                messagebox.showerror("Invalid interval", str(error), parent=self.root)
+            if name in self.profiles.names() and not self._confirm("Replace the saved profile with these settings?"):
                 return
+            self.profiles.save(name, plan)
+            self._set_profile(name)
+            self._message("")
+        except (ValueError, OSError) as exc:
+            self._message(str(exc))
 
-        sequence: tuple[ClickStep, ...] = ()
-        keyboard_sequence: tuple[KeyboardStep, ...] = ()
-        if action in ("Mouse click", "Mouse sequence"):
-            target = {
-                "Left": mouse.Button.left,
-                "Right": mouse.Button.right,
-                "Middle": mouse.Button.middle,
-            }[self.button_var.get()]
-            if action == "Mouse sequence":
-                if not self.steps:
-                    self.status_var.set("ADD POSITIONS")
-                    messagebox.showerror(
-                        "No positions",
-                        "Add at least one screen position to the click order.",
-                        parent=self.root,
-                    )
-                    return
-                sequence = tuple(self.steps)
-        else:
-            if action == "Keyboard text":
-                if not self.keyboard_steps:
-                    self.status_var.set("ADD KEYBOARD STEPS")
-                    messagebox.showerror(
-                        "No keyboard steps",
-                        "Add at least one text or Enter step to the keyboard order.",
-                        parent=self.root,
-                    )
-                    return
-                target = None
-                keyboard_sequence = tuple(self.keyboard_steps)
-            else:
-                try:
-                    target = key_from_name(self.target_key_var.get())
-                except ValueError as error:
-                    self.status_var.set("CHECK KEY")
-                    messagebox.showerror("Invalid key", str(error), parent=self.root)
-                    return
-                if normalize_key(self.target_key_var.get()) == self.hotkey:
-                    self.status_var.set("KEY CONFLICT")
-                    messagebox.showerror(
-                        "Key conflict",
-                        "The repeated key cannot also be the global toggle key.",
-                        parent=self.root,
-                    )
-                    return
+    def _load(self, name):
+        try:
+            plan = self.profiles.load(name) if name else Plan()
+            if (self.text.entry.text() or self.path.steps or self.text.steps) and not self._confirm(
+                "Replace the current settings and all sequence steps? Unsaved changes will be lost."
+            ):
+                return
+            self.apply_plan(plan)
+            self._set_profile(name)
+        except (ValueError, OSError) as exc:
+            self._message(str(exc))
 
-        self.clicking = True
-        self.stop_event.clear()
-        self._update_rate_settings()
-        self.status_var.set("CLICKING")
-        self._set_activity_running(True)
-        self.action_button.configure(
-            text="STOP CLICKING",
-            bg="#ff796c",
-            activebackground="#ff988e",
-        )
-        threading.Thread(
-            target=self._click_loop,
-            args=(
-                interval,
-                action,
-                target,
-                sequence,
-                keyboard_sequence,
-                rate_range,
-                repeat_times,
-            ),
-            daemon=True,
-        ).start()
+    def _set_profile(self, name):
+        self.profile_name = name
+        short = name if len(name) <= 20 else name[:18] + "…"
+        self.profile_btn.setText(" " + (short.replace("&", "&&") or "Profiles"))
+        self.profile_btn.setToolTip(name or "Save, load or delete a profile")
 
-    def stop_clicking(self) -> None:
-        self.clicking = False
-        self.stop_event.set()
-        self._update_rate_settings()
-        self.status_var.set("READY")
-        self._set_activity_running(False)
-        self.action_button.configure(
-            text="START CLICKING",
-            bg="#d5f36a",
-            activebackground="#e2f995",
+    def _confirm(self, message):
+        return QMessageBox.question(self, "Profiles", message, QMessageBox.Yes | QMessageBox.No,
+                                    QMessageBox.No) == QMessageBox.Yes
+
+    def _delete(self, name):
+        if not self._confirm(f"Delete the saved profile “{name}”?"):
+            return
+        try:
+            self.profiles.delete(name)
+            if self.profile_name == name:
+                self._set_profile("")
+        except (ValueError, OSError) as exc:
+            self._message(str(exc))
+
+    def _help(self):
+        QMessageBox.information(
+            self, "Using Auto Clicker",
+            f"Press {key_label(self.hotkey)} to start or stop. Esc always cancels a countdown, capture or run.\n\n"
+            "Move to your target window during the start delay. Clicks and keystrokes go to the active desktop. "
+            "Choose Set count for a short test. A double click counts as one action.\n\n"
+            "In Mouse path or Fixed point, press F8 at a location to capture it. "
+            "Double-click a step to edit it. Each pass through a list counts as one cycle.\n\n"
+            "Use Profiles to save the current mode on this computer. Text steps are stored in plain text.\n\n"
+            "On Mac, use Fn with the function keys if needed. Allow Accessibility and Input Monitoring in "
+            "System Settings → Privacy & Security, then reopen the app.",
         )
 
-    def _set_activity_running(self, running: bool) -> None:
-        if running:
-            self.activity_var.set(f"RUNNING  |  PRESS {self.hotkey_var.get()} TO STOP")
-            self.activity_banner.configure(bg="#542d2a", fg="#ff9b8f")
-            self.root.title("RUNNING - Auto Clicker & Typer")
-        else:
-            self.activity_var.set(f"READY  |  PRESS {self.hotkey_var.get()} TO START")
-            self.activity_banner.configure(bg="#263329", fg="#d5f36a")
-            self.root.title("Auto Clicker & Typer")
+    def _connect(self):
+        try:
+            self.shortcuts.start()
+            self.shortcuts.configure(self.hotkey)
+            self.issue = self.shortcuts.health_error()
+        except Exception as exc:
+            self.issue = str(exc) or "Global shortcuts are unavailable."
+        self._message("")
+        self._render(self.runner.snapshot())
 
-    def _click_loop(
-        self,
-        interval: int,
-        action: str,
-        target: mouse.Button | KeyboardTarget | None,
-        sequence: tuple[ClickStep, ...],
-        keyboard_sequence: tuple[KeyboardStep, ...],
-        rate_range: tuple[float, float] | None,
-        repeat_times: int,
-    ) -> None:
-        completed_repeats = 0
-        while (
-            not self.stop_event.is_set()
-            and not has_reached_repeat_limit(completed_repeats, repeat_times)
-        ):
-            try:
-                if action == "Mouse sequence":
-                    if not isinstance(target, mouse.Button):
-                        raise TypeError("Mouse sequence requires a mouse button.")
-                    completed = run_sequence_cycle(
-                        sequence,
-                        lambda x, y: self._click_position(x, y, target),
-                        lambda gap: self._wait_for_next_action(gap, rate_range),
-                        wait_after_last=(
-                            not has_reached_repeat_limit(
-                                completed_repeats + 1,
-                                repeat_times,
-                            )
-                        ),
-                    )
-                    if not completed:
-                        return
-                    completed_repeats += 1
-                    continue
-                if action == "Keyboard text":
-                    completed = run_keyboard_sequence_cycle(
-                        keyboard_sequence,
-                        self._send_keyboard_sequence_step,
-                        lambda gap: self._wait_for_next_action(gap, rate_range),
-                        wait_after_last=(
-                            not has_reached_repeat_limit(
-                                completed_repeats + 1,
-                                repeat_times,
-                            )
-                        ),
-                    )
-                    if not completed:
-                        return
-                    completed_repeats += 1
-                    continue
-                if action == "Mouse click":
-                    if not isinstance(target, mouse.Button):
-                        raise TypeError("Mouse click requires a mouse button.")
-                    self.mouse_controller.click(target)
+    def _message(self, message):
+        text = self.issue or message
+        self.notice.setText(text)
+        self.notice.setVisible(bool(text))
+        self.retry.setVisible(bool(self.issue))
+        self.notice_bar.setVisible(bool(text))
+
+    def _begin(self, target):
+        if self.running or self.issue:
+            return
+        self.capture = target
+        key = target in ("key", "hotkey")
+        self.shortcuts.configure(self.hotkey, capturing=key)
+        self._message("Press a key to assign it, or Esc to cancel." if key else
+                      "Move the pointer to the target, then press F8. Esc cancels.")
+        self._render(self.runner.snapshot())
+
+    def _end_capture(self):
+        self.capture = ""
+        self.shortcuts.configure(self.hotkey)
+        self.hotkey_btn.setText(key_label(self.hotkey).replace("&", "&&"))
+        self.key_btn.setText(" " + key_label(self.key).replace("&", "&&"))
+        self._message("")
+        self._render(self.runner.snapshot())
+
+    def _capture(self, key):
+        if key == "esc":
+            self._end_capture()
+            return
+        try:
+            if self.capture == "hotkey":
+                name = validate_hotkey(key)
+                if self.mode == "key" and name == self.key:
+                    raise ValueError("The toggle and repeat key must be different.")
+                self.hotkey = name
+            elif self.capture == "key":
+                key_from_name(key)
+                if key == self.hotkey:
+                    raise ValueError("Choose a key other than the start/stop shortcut.")
+                self.key = key
+            elif key == "f8":
+                x, y = self.shortcuts.position()
+                if self.capture == "step":
+                    self.path.append((x, y, 100))
                 else:
-                    if target is None or isinstance(target, mouse.Button):
-                        raise TypeError("Keyboard input requires a keyboard target.")
-                    send_keyboard_input(target, self.keyboard_controller)
-            except Exception as error:
-                self.root.after(0, self._click_failed, str(error))
+                    self.x.set(x)
+                    self.y.set(y)
+            else:
                 return
-            self._record_action()
-            completed_repeats += 1
-            if has_reached_repeat_limit(completed_repeats, repeat_times):
-                break
-            if self._wait_for_next_action(interval / 1000, rate_range):
+        except Exception as exc:
+            self._end_capture()
+            self._message(str(exc))
+            return
+        self._end_capture()
+
+    def _shortcut(self, key):
+        if self.capture:
+            self._capture(key)
+        elif self.running:
+            if key in ("esc", self.hotkey):
+                self.runner.stop()
+        elif key == "f8" and (self.mode == "sequence" or self.mode == "click" and self.where.index()):
+            self.capture = "step" if self.mode == "sequence" else "point"
+            self._capture(key)
+        elif key == self.hotkey:
+            focus = QApplication.focusWidget()
+            if self.isActiveWindow() and isinstance(focus, QLineEdit) and (
+                len(key) == 1 or key in ("enter", "tab", "backspace", "delete")
+            ):
                 return
+            self.toggle()
 
-        if has_reached_repeat_limit(completed_repeats, repeat_times):
-            self.root.after(0, self._repeat_limit_reached)
+    def eventFilter(self, obj, event):
+        # Avoid typing an assigned key into an editor or activating a focused
+        # button as well as the global shortcut. The hook handles these keys.
+        if event.type() == QEvent.KeyPress and isinstance(obj, QWidget) and obj.window() == self:
+            if self.capture and not self.issue:
+                return True
+            if self.running and event.key() == Qt.Key_Escape:
+                self.runner.stop()
+                return True
+        return super().eventFilter(obj, event)
 
-    def _wait_for_next_action(
-        self,
-        fallback_seconds: float,
-        rate_range: tuple[float, float] | None,
-    ) -> bool:
-        interval_seconds = action_interval_seconds(
-            fallback_seconds,
-            rate_range,
+    def toggle(self):
+        self.run.setChecked(self.running)
+        if self.capture:
+            self._end_capture()
+        elif self.running:
+            self.runner.stop()
+        elif not self.issue:
+            try:
+                self._message("")
+                plan = self.plan()
+                if self.minimize.isChecked() and not self.isMinimized():
+                    self.auto_minimized = True
+                    self.showMinimized()
+                self.runner.start(plan)
+            except (ValueError, RuntimeError) as exc:
+                self._message(str(exc))
+        self._render(self.runner.snapshot())
+
+    def tick(self):
+        issue = self.shortcuts.health_error()
+        if issue and not self.issue:
+            self.issue = issue
+            self.runner.stop()
+            self._end_capture()
+        pending = self.shortcuts.poll()
+        if not self.issue and not QApplication.activeModalWidget() and not QApplication.activePopupWidget():
+            for key in pending:
+                self._shortcut(key)
+        self._render(self.runner.snapshot())
+
+    def _render(self, progress):
+        state = progress.state
+        render_key = (state, progress.actions, progress.cycles, int(progress.elapsed),
+                      math.ceil(progress.remaining), progress.error, self.capture, self.issue, self.hotkey)
+        if render_key == self._last_render:
+            return
+        self._last_render = render_key
+        self.running = state in ACTIVE
+        if self.auto_minimized and not self.running:
+            if self.isMinimized():
+                self.showNormal()
+            self.auto_minimized = False
+        locked = self.running or bool(self.capture)
+        for widget in (self.content, self.modes, self.profile_btn, self.help, self.pin):
+            widget.setEnabled(not locked)
+        self.run.setEnabled(not self.issue and state != "stopping")
+        self.run.setChecked(self.running)
+        self.run.setText(" Cancel" if self.capture else " Stop" if self.running else " Start")
+        self.run.setIcon(icon("stop" if locked else "play", "#ffffff"))
+        status = STATES.get(state, "")
+        if state == "countdown":
+            status = f"Starting in {math.ceil(progress.remaining)}s"
+        if self.capture:
+            status = "Listening"
+        if self.issue:
+            status = "Unavailable"
+        self.status.setText(status)
+        color = "#ff8190" if self.issue or state == "error" else (
+            "#f8cb75" if self.capture or state == "countdown" else "#66e3b0"
         )
-        return self.stop_event.wait(interval_seconds)
+        self.dot.setStyleSheet(f"color: {color}")
+        hotkey = key_label(self.hotkey)
+        self.status_hint.setText("Check permissions" if self.issue else "Esc to cancel" if self.capture else
+                                 f"{hotkey} or Esc to stop" if self.running else f"{hotkey} to start")
+        self.actions.setText(f"{progress.actions:,}")
+        self.cycles.setText(f"{progress.cycles:,}")
+        minutes, seconds = divmod(int(progress.elapsed), 60)
+        self.time.setText(f"{minutes:02d}:{seconds:02d}")
+        if state == "error" and self.last_state != "error":
+            self._message(progress.error)
+        self.last_state = state
+        self.setWindowTitle(f"{status} · Auto Clicker" if self.running else "Auto Clicker")
 
-    def _send_keyboard_sequence_step(self, target: KeyboardTarget) -> None:
-        send_keyboard_input(target, self.keyboard_controller)
-        self._record_action()
+    def closeEvent(self, event):
+        self.timer.stop()
+        QApplication.instance().removeEventFilter(self)
+        self.runner.close()
+        self.shortcuts.close()
+        super().closeEvent(event)
 
-    def _repeat_limit_reached(self) -> None:
-        self.stop_clicking()
-        self.status_var.set("REPEAT LIMIT REACHED")
-        self.activity_var.set("COMPLETE  |  REPEAT LIMIT REACHED")
 
-    def _click_position(self, x: int, y: int, button: mouse.Button) -> None:
-        self.mouse_controller.position = (x, y)
-        self.mouse_controller.click(button)
-        self._record_action()
+def create_app():
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("Auto Clicker")
+    theme(app)
+    return app
 
-    def _record_action(self) -> None:
-        self.action_count += 1
-        self.root.after(0, self.count_var.set, str(self.action_count))
 
-    def _click_failed(self, message: str) -> None:
-        self.stop_clicking()
-        self.status_var.set("CLICK FAILED")
-        self.activity_var.set("CLICK FAILED  |  CHECK THE ERROR")
-        self.activity_banner.configure(bg="#59451f", fg="#ffd27a")
-        messagebox.showerror("Click failed", message, parent=self.root)
-
-    def _close(self) -> None:
-        self.stop_event.set()
-        self.listener.stop()
-        self.root.destroy()
+def main():
+    smoke = "--smoke-test" in sys.argv
+    app = create_app()
+    window = ScreenClicker(smoke=smoke)
+    window.show()
+    if smoke:
+        app.processEvents()
+        if window.plan() != Plan() or app.windowIcon().isNull() or not (ASSETS / "down.svg").is_file():
+            raise RuntimeError("Missing packaged resources or inconsistent defaults.")
+        for i in range(len(MODES)):
+            window.modes.select(i)
+            app.processEvents()
+        window.close()
+        return 0
+    return app.exec()
 
 
 if __name__ == "__main__":
-    app_root = tk.Tk()
-    ScreenClicker(app_root)
-    app_root.mainloop()
+    sys.exit(main())
